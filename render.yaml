@@ -1,0 +1,73 @@
+services:
+  - type: web
+    name: school-management-api
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn boot:app --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 30
+    healthCheckPath: /api/v1/health/live
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DB_POOL_MIN
+        value: "1"
+      - key: DB_POOL_MAX
+        value: "10"
+      - key: MAX_CONTENT_LENGTH_BYTES
+        value: "2097152"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: Lax
+      - key: REFRESH_COOKIE_NAME
+        value: school_refresh
+      - key: ACCESS_TTL_S
+        value: "900"
+      - key: REFRESH_TTL_S
+        value: "1209600"
+      - key: SUPABASE_MEDIA_BUCKET
+        value: school-media
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SIGNING_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: PAYMENT_WEBHOOK_SECRETS_JSON
+        sync: false
+      - key: EMAIL_WEBHOOK_SECRET
+        sync: false
+      - key: ZOOM_WEBHOOK_SECRET
+        sync: false
+
+  - type: worker
+    name: school-outbox-worker
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python worker.py
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DB_POOL_MIN
+        value: "1"
+      - key: DB_POOL_MAX
+        value: "5"
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SIGNING_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
