@@ -1688,7 +1688,3 @@ def requeue_failed_outbox_event(conn: Any, event_id: str) -> bool:
     with conn.cursor() as cur:
         cur.execute(sql, (event_id,))
         return cur.fetchone() is not None
-
-
-
-dddddddddddddddddddddddddddd
