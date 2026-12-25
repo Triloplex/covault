@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from werkzeug.middleware.proxy_fix import ProxyFix
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -19,7 +20,7 @@ from flask import Flask, g, jsonify, request
 import jwt
 
 from db_querier import DbQuerier
-from endpoint import api_bp
+from endpoint import *
 from processor import Processor
 
 
@@ -352,3 +353,28 @@ def create_app() -> Flask:
 
 
 app = create_app()
+def _acquire_db_conn():
+    """Replace with your existing Supabase pooler connection getter."""
+    import psycopg
+
+    dsn = os.environ["DATABASE_URL"]
+    return psycopg.connect(dsn)
+
+
+app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.config["DB_CONN_GETTER"] = _acquire_db_conn
+
+app.register_blueprint(school_bp)
+app.register_blueprint(admin_bp)
+app.register_blueprint(dev_bp)
+
+
+@app.route("/", methods=["GET", "HEAD"])
+def root_probe():
+    return jsonify({"status": "ok", "service": "covault-api-wsfr"}), 200
+
+
+@app.get("/api/v1/health/live")
+def health_live():
+    return jsonify({"status": "live"}), 200
