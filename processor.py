@@ -8,7 +8,9 @@ import hmac
 import secrets
 from typing import Any, Callable, Protocol
 import uuid
-
+import re
+from contextlib import contextmanager
+import db_querier
 
 # ---------------------------------------------------------------------------
 # Domain Errors (mapped to HTTP status codes in endpoint.py)
@@ -995,3 +997,149 @@ class Processor:
     def list_audit_logs(self, ctx: dict[str, Any], cursor: str | None, limit: int) -> list[dict[str, Any]]:
         self.policy.assert_any_role(ctx, frozenset({"admin"}))
         return self.db.list_audit_logs(ctx["school_id"], cursor=cursor, limit=min(max(limit, 1), 200))
+ALLOWED_SCHOOL_TRANSITIONS: dict[str, set[str]] = {
+    "pending_review": {"active", "rejected"},
+    "active": {"suspended"},
+    "suspended": {"active"},
+    "rejected": {"pending_review"},
+}
+
+
+class PortalError(Exception):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    if len(slug) < 3:
+        raise PortalError("School name must produce a valid slug.", 422)
+    return slug[:64]
+
+
+@contextmanager
+def _tx(get_conn: Callable[[], Any]):
+    conn = get_conn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def register_school(
+    get_conn: Callable[[], Any],
+    *,
+    name: str,
+    contact_email: str,
+    idempotency_key: str,
+    country_code: str = "UG",
+) -> dict[str, Any]:
+    if not name.strip() or "@" not in contact_email:
+        raise PortalError("Valid school name and contact_email are required.", 422)
+    slug = _slugify(name)
+
+    with _tx(get_conn) as conn:
+        existing = db_querier.get_school_status_by_slug(conn, slug)
+        if existing:
+            raise PortalError("A school with this slug already exists.", 409)
+
+        school = db_querier.insert_school_registration(
+            conn,
+            name=name.strip(),
+            slug=slug,
+            contact_email=contact_email.strip().lower(),
+            country_code=country_code.upper(),
+        )
+        db_querier.insert_audit_log(
+            conn,
+            actor_id=f"portal:{contact_email.strip().lower()}",
+            role="school_applicant",
+            action="school.registered",
+            target_type="school",
+            target_id=school["id"],
+            metadata={"slug": slug},
+        )
+        db_querier.insert_outbox_event(
+            conn,
+            event_type="school.registered",
+            aggregate_id=school["id"],
+            payload={"school_id": school["id"], "slug": slug, "email": contact_email.strip().lower()},
+            idempotency_key=idempotency_key,
+        )
+        return school
+
+
+def transition_school_status(
+    get_conn: Callable[[], Any],
+    *,
+    school_id: str,
+    next_status: str,
+    actor_id: str,
+    role: str,
+    idempotency_key: str,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    if next_status not in {"active", "suspended", "rejected", "pending_review"}:
+        raise PortalError("Invalid target status.", 422)
+
+    with _tx(get_conn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM schools WHERE id = %s FOR UPDATE", (school_id,))
+            row = cur.fetchone()
+        if not row:
+            raise PortalError("School not found.", 404)
+
+        current_status = row[0]
+        if next_status not in ALLOWED_SCHOOL_TRANSITIONS.get(current_status, set()):
+            raise PortalError(
+                f"Cannot transition school from '{current_status}' to '{next_status}'.",
+                409,
+            )
+
+        updated = db_querier.update_school_status(
+            conn,
+            school_id=school_id,
+            next_status=next_status,
+            reason=reason,
+        )
+        db_querier.insert_audit_log(
+            conn,
+            actor_id=actor_id,
+            role=role,
+            action=f"school.{next_status}",
+            target_type="school",
+            target_id=school_id,
+            metadata={"from": current_status, "to": next_status, "reason": reason},
+        )
+        db_querier.insert_outbox_event(
+            conn,
+            event_type=f"school.{next_status}",
+            aggregate_id=school_id,
+            payload={"school_id": school_id, "status": next_status, "reason": reason},
+            idempotency_key=idempotency_key,
+        )
+        return updated
+
+
+def retry_outbox_event(
+    get_conn: Callable[[], Any],
+    *,
+    event_id: str,
+    actor_id: str,
+) -> None:
+    with _tx(get_conn) as conn:
+        ok = db_querier.requeue_failed_outbox_event(conn, event_id)
+        if not ok:
+            raise PortalError("Outbox event not found or not in failed/dead_letter state.", 409)
+        db_querier.insert_audit_log(
+            conn,
+            actor_id=actor_id,
+            role="developer",
+            action="outbox.requeued",
+            target_type="outbox_event",
+            target_id=event_id,
+            metadata={},
+        )
