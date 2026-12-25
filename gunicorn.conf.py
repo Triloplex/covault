@@ -1,3 +1,4 @@
+import encodings.idna
 import codecs
 
 def _ensure_idna():
