@@ -5,9 +5,13 @@ from decimal import Decimal
 import hashlib
 import hmac
 import time
-from typing import Any, Literal
+from typing import Any, Literal,Callable
 import uuid
-
+import os
+import sys
+import db_querier
+import processor
+from functools import wraps
 from flask import Blueprint, current_app, g, jsonify, make_response, request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -1297,3 +1301,139 @@ def health_ready():
     if not _processor().health_ready():
         return _error_response("SERVICE_UNAVAILABLE", "Dependencies not ready", 503)
     return jsonify({"status": "ready"}), 200
+school_bp = Blueprint("schools", __name__, url_prefix="/api/v1/schools")
+admin_bp = Blueprint("admin", __name__, url_prefix="/api/v1/admin")
+dev_bp = Blueprint("dev", __name__, url_prefix="/api/v1/dev")
+
+
+def _get_conn() -> Any:
+    getter: Callable[[], Any] = current_app.config["DB_CONN_GETTER"]
+    return getter()
+
+
+def _require_role(expected_role: str):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            header_name = "X-Dev-Key" if expected_role == "developer" else "X-Admin-Key"
+            env_name = "DEV_PORTAL_KEY" if expected_role == "developer" else "ADMIN_PORTAL_KEY"
+            expected_secret = os.getenv(env_name, "")
+            provided = request.headers.get(header_name, "")
+
+            if not expected_secret or not hmac.compare_digest(provided, expected_secret):
+                return jsonify({"error": "forbidden", "role_required": expected_role}), 403
+
+            request.environ["PORTAL_ACTOR"] = request.headers.get("X-Actor-Id", f"{expected_role}:api")
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+@school_bp.post("/register")
+def register_school_endpoint():
+    body = request.get_json(silent=True) or {}
+    idem_key = request.headers.get("Idempotency-Key") or f"reg:{body.get('name', '').lower()}"
+    try:
+        school = processor.register_school(
+            _get_conn,
+            name=str(body.get("name", "")),
+            contact_email=str(body.get("contact_email", "")),
+            country_code=str(body.get("country_code", "UG")),
+            idempotency_key=idem_key,
+        )
+        return jsonify({"school": school}), 201
+    except processor.PortalError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
+@school_bp.get("/<slug>/status")
+def school_status_endpoint(slug: str):
+    with _get_conn() as conn:
+        record = db_querier.get_school_status_by_slug(conn, slug)
+    if not record:
+        return jsonify({"error": "not_found"}), 404
+    return jsonify({"school": record}), 200
+
+
+@admin_bp.get("/schools")
+@_require_role("admin")
+def admin_list_schools():
+    status_filter = request.args.get("status")
+    limit = min(int(request.args.get("limit", 50)), 200)
+    offset = max(int(request.args.get("offset", 0)), 0)
+    with _get_conn() as conn:
+        schools = db_querier.list_schools_for_admin(conn, status=status_filter, limit=limit, offset=offset)
+    return jsonify({"schools": schools}), 200
+
+
+@admin_bp.post("/schools/<school_id>/transition")
+@_require_role("admin")
+def admin_transition_school(school_id: str):
+    body = request.get_json(silent=True) or {}
+    idem_key = request.headers.get("Idempotency-Key", f"tx:{school_id}:{body.get('status', '')}")
+    try:
+        updated = processor.transition_school_status(
+            _get_conn,
+            school_id=school_id,
+            next_status=str(body.get("status", "")),
+            reason=body.get("reason"),
+            actor_id=request.environ["PORTAL_ACTOR"],
+            role="admin",
+            idempotency_key=idem_key,
+        )
+        return jsonify({"school": updated}), 200
+    except processor.PortalError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
+
+
+@admin_bp.get("/audit-logs")
+@_require_role("admin")
+def admin_audit_logs():
+    limit = min(int(request.args.get("limit", 100)), 500)
+    with _get_conn() as conn:
+        logs = db_querier.list_audit_logs(conn, limit=limit)
+    return jsonify({"audit_logs": logs}), 200
+
+
+@dev_bp.get("/status")
+@_require_role("developer")
+def dev_status():
+    db_ok = False
+    outbox = {}
+    try:
+        with _get_conn() as conn:
+            outbox = db_querier.get_outbox_metrics(conn)
+            db_ok = True
+    except Exception as exc:
+        outbox = {"error": type(exc).__name__}
+
+    return jsonify(
+        {
+            "service": "covault-api-wsfr",
+            "python_version": sys.version.split()[0],
+            "db_reachable": db_ok,
+            "outbox": outbox,
+            "env_flags": {
+                "database_url_set": bool(os.getenv("DATABASE_URL")),
+                "redis_url_set": bool(os.getenv("REDIS_URL") or os.getenv("UPSTASH_REDIS_REST_URL")),
+                "admin_key_set": bool(os.getenv("ADMIN_PORTAL_KEY")),
+                "dev_key_set": bool(os.getenv("DEV_PORTAL_KEY")),
+            },
+        }
+    ), 200
+
+
+@dev_bp.post("/outbox/<event_id>/retry")
+@_require_role("developer")
+def dev_retry_outbox(event_id: str):
+    try:
+        processor.retry_outbox_event(
+            _get_conn,
+            event_id=event_id,
+            actor_id=request.environ["PORTAL_ACTOR"],
+        )
+        return jsonify({"requeued": True, "event_id": event_id}), 200
+    except processor.PortalError as exc:
+        return jsonify({"error": str(exc)}), exc.status_code
