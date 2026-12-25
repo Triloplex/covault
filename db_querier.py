@@ -1474,3 +1474,221 @@ class DbQuerier:
                     """,
                     (error[:500], event_id),
                 )
+def insert_school_registration(
+    conn: Any,
+    *,
+    name: str,
+    slug: str,
+    contact_email: str,
+    country_code: str = "UG",
+) -> dict[str, Any]:
+    sql = """
+        INSERT INTO schools (name, slug, contact_email, country_code, status)
+        VALUES (%s, %s, %s, %s, 'pending_review')
+        RETURNING id, name, slug, status, created_at
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, (name, slug, contact_email, country_code))
+        row = cur.fetchone()
+    return {
+        "id": str(row[0]),
+        "name": row[1],
+        "slug": row[2],
+        "status": row[3],
+        "created_at": row[4].isoformat() if hasattr(row[4], "isoformat") else str(row[4]),
+    }
+
+
+def get_school_status_by_slug(conn: Any, slug: str) -> dict[str, Any] | None:
+    sql = """
+        SELECT id, name, slug, status, verified_at, rejection_reason
+        FROM schools
+        WHERE slug = %s
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, (slug,))
+        row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": str(row[0]),
+        "name": row[1],
+        "slug": row[2],
+        "status": row[3],
+        "verified_at": row[4].isoformat() if row[4] and hasattr(row[4], "isoformat") else row[4],
+        "rejection_reason": row[5],
+    }
+
+
+def list_schools_for_admin(
+    conn: Any,
+    *,
+    status: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    if status:
+        sql = """
+            SELECT id, name, slug, contact_email, status, created_at
+            FROM schools
+            WHERE status = %s
+            ORDER BY created_at DESC
+            LIMIT %s OFFSET %s
+        """
+        params = (status, limit, offset)
+    else:
+        sql = """
+            SELECT id, name, slug, contact_email, status, created_at
+            FROM schools
+            ORDER BY created_at DESC
+            LIMIT %s OFFSET %s
+        """
+        params = (limit, offset)
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    return [
+        {
+            "id": str(r[0]),
+            "name": r[1],
+            "slug": r[2],
+            "contact_email": r[3],
+            "status": r[4],
+            "created_at": r[5].isoformat() if hasattr(r[5], "isoformat") else str(r[5]),
+        }
+        for r in rows
+    ]
+
+
+def update_school_status(
+    conn: Any,
+    *,
+    school_id: str,
+    next_status: str,
+    reason: str | None = None,
+) -> dict[str, Any] | None:
+    sql = """
+        UPDATE schools
+        SET
+            status = %s,
+            verified_at = CASE WHEN %s = 'active' THEN NOW() ELSE verified_at END,
+            rejection_reason = %s,
+            updated_at = NOW()
+        WHERE id = %s
+        RETURNING id, slug, status, verified_at, rejection_reason
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, (next_status, next_status, reason, school_id))
+        row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": str(row[0]),
+        "slug": row[1],
+        "status": row[2],
+        "verified_at": row[3].isoformat() if row[3] and hasattr(row[3], "isoformat") else row[3],
+        "rejection_reason": row[4],
+    }
+
+
+def insert_audit_log(
+    conn: Any,
+    *,
+    actor_id: str,
+    role: str,
+    action: str,
+    target_type: str,
+    target_id: str,
+    metadata: dict[str, Any],
+) -> None:
+    sql = """
+        INSERT INTO audit_logs (actor_id, role, action, target_type, target_id, metadata_json)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            sql,
+            (actor_id, role, action, target_type, target_id, json.dumps(metadata)),
+        )
+
+
+def list_audit_logs(conn: Any, *, limit: int = 100) -> list[dict[str, Any]]:
+    sql = """
+        SELECT id, actor_id, role, action, target_type, target_id, metadata_json, created_at
+        FROM audit_logs
+        ORDER BY created_at DESC
+        LIMIT %s
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, (limit,))
+        rows = cur.fetchall()
+    return [
+        {
+            "id": str(r[0]),
+            "actor_id": r[1],
+            "role": r[2],
+            "action": r[3],
+            "target_type": r[4],
+            "target_id": r[5],
+            "metadata": r[6],
+            "created_at": r[7].isoformat() if hasattr(r[7], "isoformat") else str(r[7]),
+        }
+        for r in rows
+    ]
+
+
+def insert_outbox_event(
+    conn: Any,
+    *,
+    event_type: str,
+    aggregate_id: str,
+    payload: dict[str, Any],
+    idempotency_key: str,
+) -> None:
+    sql = """
+        INSERT INTO outbox_events (event_type, aggregate_id, payload_json, idempotency_key, status)
+        VALUES (%s, %s, %s, %s, 'pending')
+        ON CONFLICT (idempotency_key) DO NOTHING
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            sql,
+            (event_type, aggregate_id, json.dumps(payload), idempotency_key),
+        )
+
+
+def get_outbox_metrics(conn: Any) -> dict[str, Any]:
+    sql = """
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'pending') AS pending_count,
+            COUNT(*) FILTER (WHERE status = 'processing') AS processing_count,
+            COUNT(*) FILTER (WHERE status IN ('failed', 'dead_letter')) AS failed_count,
+            EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'pending')))::INT AS oldest_pending_sec
+        FROM outbox_events
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql)
+        row = cur.fetchone()
+    return {
+        "pending": int(row[0] or 0),
+        "processing": int(row[1] or 0),
+        "failed": int(row[2] or 0),
+        "oldest_pending_seconds": int(row[3] or 0),
+    }
+
+
+def requeue_failed_outbox_event(conn: Any, event_id: str) -> bool:
+    sql = """
+        UPDATE outbox_events
+        SET status = 'pending', attempts = 0, last_error = NULL, updated_at = NOW()
+        WHERE id = %s AND status IN ('failed', 'dead_letter')
+        RETURNING id
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, (event_id,))
+        return cur.fetchone() is not None
+
+
+
+dddddddddddddddddddddddddddd
