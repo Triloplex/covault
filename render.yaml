@@ -10,7 +10,7 @@ services:
       - key: APP_ENV
         value: production
       - key: PYTHON_VERSION
-        value: 3.12.7
+        value: 3.12.8
       - key: DB_POOL_MIN
         value: "1"
       - key: DB_POOL_MAX
